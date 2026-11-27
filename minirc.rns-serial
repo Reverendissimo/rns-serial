@@ -1,0 +1,15 @@
+# Minicom profile for the RNS virtual serial bridge.
+# Usage: minicom rns-serial
+# (looks up ~/.minirc.rns-serial or this file via -F / path conventions)
+#
+# Critical: do NOT add carriage returns — the bridge is a transparent byte pipe.
+pu port             /tmp/rns-serial
+pu baudrate         115200
+pu bits             8
+pu parity           N
+pu stopbits         1
+pu rtscts           No
+pu xonxoff          No
+pu localecho        No
+pu addcarreturn     No
+pu linewrap         No

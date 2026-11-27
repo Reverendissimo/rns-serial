@@ -1,0 +1,14 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+dist/
+build/
+*.log
+.rns_serial/
+text.txt
+test.txt
+*.bin
+.DS_Store
