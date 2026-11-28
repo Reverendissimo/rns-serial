@@ -34,7 +34,8 @@ def main(argv: list[str] | None = None) -> int:
         help="Connect to a listening serial destination (32 hex chars)",
     )
     parser.add_argument(
-        "--serial-config",
+        "--rns-config",
+        dest="rns_config",
         default=DEFAULT_SERIAL_CONFIG,
         help=f"rns-serial INI config path (default: {DEFAULT_SERIAL_CONFIG})",
     )
@@ -75,7 +76,7 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
 
-    cfg_path = ensure_default_config(args.serial_config)
+    cfg_path = ensure_default_config(args.rns_config)
     settings = load_settings(cfg_path)
     settings = apply_overrides(
         settings,
