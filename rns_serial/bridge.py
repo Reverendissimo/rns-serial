@@ -34,8 +34,8 @@ def main(argv: list[str] | None = None) -> int:
         help="Connect to a listening serial destination (32 hex chars)",
     )
     parser.add_argument(
-        "--rns-config",
-        dest="rns_config",
+        "--rns-serial-config",
+        dest="rns_serial_config",
         default=DEFAULT_SERIAL_CONFIG,
         help=f"rns-serial INI config path (default: {DEFAULT_SERIAL_CONFIG})",
     )
@@ -50,9 +50,10 @@ def main(argv: list[str] | None = None) -> int:
         help="Override [serial] identity",
     )
     parser.add_argument(
-        "--config",
+        "--rns-config",
+        dest="rns_config",
         default=None,
-        help="Alternative Reticulum config directory",
+        help="Alternate Reticulum config directory (default: ~/.reticulum)",
     )
     parser.add_argument(
         "--coalesce-ms",
@@ -76,7 +77,7 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
 
-    cfg_path = ensure_default_config(args.rns_config)
+    cfg_path = ensure_default_config(args.rns_serial_config)
     settings = load_settings(cfg_path)
     settings = apply_overrides(
         settings,
@@ -88,7 +89,7 @@ def main(argv: list[str] | None = None) -> int:
         },
     )
 
-    session = SerialSession(settings=settings, configdir=args.config)
+    session = SerialSession(settings=settings, configdir=args.rns_config)
     session.start_reticulum()
 
     try:

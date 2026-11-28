@@ -114,10 +114,10 @@ Budget is recomputed on every link establish, cleared on link close, and re-chec
 |--------|-------------|
 | `--listen` | Announce `rev.serial` and accept a Link |
 | `--connect DEST` | Connect to a listening destination (32 hex chars) |
-| `--rns-config PATH` | rns-serial INI (default `~/.rns_serial/config`) |
+| `--rns-serial-config PATH` | rns-serial INI (default `~/.rns_serial/config`) |
 | `--pty-path PATH` | Override `[serial] pty_path` |
 | `--identity PATH` | Override `[serial] identity` |
-| `--config DIR` | Alternate Reticulum config directory |
+| `--rns-config DIR` | Alternate Reticulum config directory (default `~/.reticulum`) |
 | `--coalesce-ms N` | Override `[timing] coalesce_ms` |
 | `--newline raw\|crlf` | Override newline mode |
 
