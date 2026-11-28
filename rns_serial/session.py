@@ -6,38 +6,44 @@ import os
 import select
 import threading
 import time
+from dataclasses import dataclass
 from typing import Optional
 
 import RNS
+from RNS.Buffer import StreamDataMessage
 
 from . import APP_NAME, ASPECT
+from .config import SerialSettings
 from .control import DATA_STREAM_ID
 from .newline import expand_cr_to_crlf, flush_pending_cr
 from .pty_endpoint import PtyEndpoint
 
 
+@dataclass
+class LinkTxBudget:
+    """Send sizing derived from the live link MDU (or pre-link assumption)."""
+
+    cached_mdu: int
+    unit: int
+    coalesce_target: int
+    resource_threshold: int
+    resource_max_blob: int
+
+
 class SerialSession:
     """Owns identity/destination, Link, Channel buffer, and PTY pump."""
 
-    DEFAULT_COALESCE_MS = 30
-    ANNOUNCE_INTERVAL_S = 3600
-    TX_QUEUE_MAX = 64 * 1024
-
     def __init__(
         self,
-        identity_path: str,
-        pty_path: str = "/tmp/rns-serial",
-        coalesce_ms: int = DEFAULT_COALESCE_MS,
+        settings: SerialSettings,
         configdir: Optional[str] = None,
-        newline: str = "crlf",
     ):
-        self.identity_path = os.path.expanduser(identity_path)
-        self.pty_path = pty_path
-        self.coalesce_ms = coalesce_ms
+        self.settings = settings
+        self.identity_path = os.path.expanduser(settings.identity)
+        self.pty_path = settings.pty_path
+        self.coalesce_ms = settings.coalesce_ms
         self.configdir = configdir
-        if newline not in ("raw", "crlf"):
-            raise ValueError("newline must be 'raw' or 'crlf'")
-        self.newline = newline
+        self.newline = settings.newline
 
         self.reticulum: Optional[RNS.Reticulum] = None
         self.identity: Optional[RNS.Identity] = None
@@ -58,6 +64,70 @@ class SerialSession:
         self._is_listener = False
         self._tx_pending_cr = False
         self._rx_pending_cr = False
+        self._budget = self._budget_from_mdu(settings.pre_link_assume_mdu)
+        self._outgoing_resource: Optional[RNS.Resource] = None
+        self._resource_lock = threading.Lock()
+
+    # --- adaptive TX budget ------------------------------------------------
+
+    def _budget_from_mdu(self, mdu: int) -> LinkTxBudget:
+        header = StreamDataMessage.HEADER_LEN
+        unit = max(1, int(mdu) - header)
+        s = self.settings
+        return LinkTxBudget(
+            cached_mdu=int(mdu),
+            unit=unit,
+            coalesce_target=unit,
+            resource_threshold=max(unit, s.resource_threshold_mdus * unit),
+            resource_max_blob=max(unit, s.resource_max_mdus * unit),
+        )
+
+    def _adapt_tx_budget(self, link: Optional[RNS.Link]) -> None:
+        if link is None:
+            new = self._budget_from_mdu(self.settings.pre_link_assume_mdu)
+            if new != self._budget:
+                self._budget = new
+                RNS.log(
+                    f"TX budget reset (pre-link): unit={new.unit} "
+                    f"threshold={new.resource_threshold} max_blob={new.resource_max_blob}",
+                    RNS.LOG_INFO,
+                )
+            return
+
+        try:
+            mdu = link.get_mdu()
+            if mdu is None:
+                channel = link.get_channel()
+                mdu = channel.mdu if channel is not None else self.settings.pre_link_assume_mdu
+        except Exception:
+            mdu = self.settings.pre_link_assume_mdu
+
+        new = self._budget_from_mdu(int(mdu))
+        old = self._budget
+        self._budget = new
+        if (
+            old.cached_mdu != new.cached_mdu
+            or old.unit != new.unit
+            or old.resource_threshold != new.resource_threshold
+        ):
+            RNS.log(
+                f"TX budget adapted: mdu={new.cached_mdu} unit={new.unit} "
+                f"threshold={new.resource_threshold} "
+                f"({self.settings.resource_threshold_mdus}*unit) "
+                f"max_blob={new.resource_max_blob}",
+                RNS.LOG_INFO,
+            )
+
+    def _ensure_budget_current(self) -> LinkTxBudget:
+        link = self.link
+        if link is not None:
+            try:
+                mdu = link.get_mdu()
+                if mdu is not None and int(mdu) != self._budget.cached_mdu:
+                    self._adapt_tx_budget(link)
+            except Exception:
+                pass
+        return self._budget
 
     # --- lifecycle ---------------------------------------------------------
 
@@ -121,14 +191,14 @@ class SerialSession:
             RNS.Transport.request_path(dest_hash)
 
         server_identity = None
-        deadline = time.time() + 20
+        deadline = time.time() + self.settings.path_timeout_s
         while time.time() < deadline:
             if not RNS.Transport.has_path(dest_hash):
                 RNS.Transport.request_path(dest_hash)
             server_identity = RNS.Identity.recall(dest_hash)
             if RNS.Transport.has_path(dest_hash) and server_identity is not None:
                 break
-            time.sleep(0.25)
+            time.sleep(1.0)
 
         if not RNS.Transport.has_path(dest_hash):
             raise TimeoutError(f"No path to {RNS.prettyhexrep(dest_hash)}")
@@ -161,12 +231,12 @@ class SerialSession:
         self.link.set_link_closed_callback(self._on_link_closed)
         self._running = True
 
-        if not self._link_event.wait(timeout=20):
+        if not self._link_event.wait(timeout=self.settings.link_timeout_s):
             raise TimeoutError("Link establishment timed out")
 
     def _announce_loop(self) -> None:
         while self._running:
-            time.sleep(self.ANNOUNCE_INTERVAL_S)
+            time.sleep(self.settings.announce_interval_s)
             if self._running and self.destination is not None:
                 try:
                     self.destination.announce()
@@ -180,9 +250,13 @@ class SerialSession:
         try:
             RNS.log("Link established", RNS.LOG_INFO)
             self._close_channel_buffers()
+            with self._resource_lock:
+                self._outgoing_resource = None
 
             self.link = link
             link.set_link_closed_callback(self._on_link_closed)
+            link.set_resource_strategy(RNS.Link.ACCEPT_ALL)
+            link.set_resource_concluded_callback(self._on_resource_concluded)
 
             mtu = link.get_mtu()
             mdu = link.get_mdu()
@@ -191,6 +265,7 @@ class SerialSession:
                 f"Link MTU={mtu} MDU={mdu} channel.mdu={channel.mdu}",
                 RNS.LOG_INFO,
             )
+            self._adapt_tx_budget(link)
 
             self.channel_buffer = RNS.Buffer.create_reader(
                 DATA_STREAM_ID, channel, self._on_buffer_ready
@@ -206,6 +281,7 @@ class SerialSession:
             self._link_event.set()
         except Exception as e:
             import traceback
+
             RNS.log(f"Link setup failed: {e}", RNS.LOG_ERROR)
             try:
                 with open("/tmp/rns-serial-debug.log", "a") as f:
@@ -224,15 +300,26 @@ class SerialSession:
         RNS.log("Link closed", RNS.LOG_INFO)
         self._link_event.clear()
         self._close_channel_buffers()
+        with self._resource_lock:
+            self._outgoing_resource = None
         if self.link is link:
             self.link = None
+        self._adapt_tx_budget(None)
         if not self._is_listener:
             self._running = False
 
+    def _write_pty_bytes(self, data: bytes) -> None:
+        pty = self.pty
+        if pty is None or not data:
+            return
+        if self.newline == "crlf":
+            data, self._rx_pending_cr = expand_cr_to_crlf(data, self._rx_pending_cr)
+        if data:
+            pty.write(data)
+
     def _on_buffer_ready(self, ready_bytes: int) -> None:
         buf = self.channel_buffer
-        pty = self.pty
-        if buf is None or pty is None or ready_bytes <= 0:
+        if buf is None or ready_bytes <= 0:
             return
         try:
             data = buf.read(ready_bytes)
@@ -240,12 +327,43 @@ class SerialSession:
             RNS.log(f"Buffer read error: {e}", RNS.LOG_ERROR)
             return
         if data:
-            if self.newline == "crlf":
-                data, self._rx_pending_cr = expand_cr_to_crlf(data, self._rx_pending_cr)
-            if data:
-                written = pty.write(data)
+            self._write_pty_bytes(data)
 
-    # --- PTY → Channel pump with coalesce + backpressure -------------------
+    def _on_resource_concluded(self, resource: RNS.Resource) -> None:
+        with self._resource_lock:
+            if resource is self._outgoing_resource:
+                self._outgoing_resource = None
+
+        if resource.status != RNS.Resource.COMPLETE:
+            RNS.log(
+                f"Resource transfer ended with status={resource.status}",
+                RNS.LOG_WARNING,
+            )
+            return
+
+        # Outgoing resources conclude on the sender too; only write inbound data.
+        if getattr(resource, "initiator", False):
+            return
+
+        try:
+            handle = resource.data
+            if handle is None:
+                return
+            if hasattr(handle, "read"):
+                data = handle.read()
+            elif isinstance(handle, (bytes, bytearray)):
+                data = bytes(handle)
+            else:
+                return
+        except Exception as e:
+            RNS.log(f"Resource read error: {e}", RNS.LOG_ERROR)
+            return
+
+        if data:
+            RNS.log(f"Resource RX {len(data)} bytes → PTY", RNS.LOG_VERBOSE)
+            self._write_pty_bytes(data)
+
+    # --- PTY → Channel/Resource pump ---------------------------------------
 
     def _pump_loop(self) -> None:
         coalesce_s = max(self.coalesce_ms, 1) / 1000.0
@@ -262,17 +380,13 @@ class SerialSession:
             time.sleep(0.05)
             return
 
-        # Always try to drain TX first so backpressure can clear.
         self._flush_tx()
 
-        # minicom/other clients may flip ICANON back on; with MAX_CANON=255
-        # that silently truncates long lines. Re-assert raw every loop.
         try:
             pty.ensure_raw()
         except Exception:
             pass
 
-        # Wait until local TX queue has room (flow control toward PTY)
         if not self._pty_readable.wait(timeout=0.5):
             return
 
@@ -286,7 +400,6 @@ class SerialSession:
         if readable:
             chunk = pty.read(8192)
 
-        # Gather briefly more if anything arrived
         if chunk:
             deadline = time.time() + coalesce_s
             while time.time() < deadline:
@@ -303,8 +416,7 @@ class SerialSession:
                         break
                     continue
                 chunk += more
-                target = self._target_coalesce_size()
-                if len(chunk) >= target:
+                if len(chunk) >= self._target_coalesce_size():
                     break
 
         if chunk and self.newline == "crlf":
@@ -312,8 +424,6 @@ class SerialSession:
                 chunk, self._tx_pending_cr
             )
 
-        # Enter is often a lone CR; after the coalesce window, if nothing
-        # more is pending on the PTY, flush held CR as CRLF.
         if self.newline == "crlf" and self._tx_pending_cr:
             try:
                 more_ready, _, _ = select.select([pty.fileno()], [], [], 0)
@@ -328,59 +438,134 @@ class SerialSession:
             self._flush_tx()
 
     def _target_coalesce_size(self) -> int:
-        if self.link is not None:
-            try:
-                return max(64, min(self.link.get_mdu(), 4096))
-            except Exception:
-                pass
-        return 512
+        return self._ensure_budget_current().coalesce_target
 
     def _enqueue_tx(self, data: bytes) -> None:
+        limit = self.settings.queue_max_bytes
         with self._tx_lock:
-            if len(self._tx_pending) + len(data) > self.TX_QUEUE_MAX:
-                # Apply backpressure: stop reading PTY until queue drains
+            if len(self._tx_pending) + len(data) > limit:
                 self._pty_readable.clear()
-                overflow = len(self._tx_pending) + len(data) - self.TX_QUEUE_MAX
+                overflow = len(self._tx_pending) + len(data) - limit
                 if overflow >= len(data):
                     RNS.log("TX queue full, dropping PTY read burst", RNS.LOG_WARNING)
                     return
                 data = data[:-overflow] if overflow else data
             self._tx_pending.extend(data)
 
+    def _should_use_resource(self, pending_len: int, budget: LinkTxBudget) -> bool:
+        mode = self.settings.transfer_mode
+        if mode == "channel":
+            return False
+        if mode == "resource":
+            return pending_len > 0
+        # auto
+        return pending_len >= budget.resource_threshold
+
+    def _resource_in_flight(self) -> bool:
+        with self._resource_lock:
+            return self._outgoing_resource is not None
+
     def _flush_tx(self) -> None:
+        link = self.link
         writer = self._raw_writer
-        if writer is None:
+        if link is None:
             return
 
-        # Send as many Channel messages as the link will accept right now.
-        for _ in range(64):
+        budget = self._ensure_budget_current()
+        sleep_s = max(self.settings.flush_retry_sleep_ms, 1) / 1000.0
+        max_chunks = max(1, self.settings.max_channel_chunks_per_flush)
+
+        for _ in range(max_chunks):
             with self._tx_lock:
-                if not self._tx_pending:
+                pending_len = len(self._tx_pending)
+                if pending_len == 0:
                     self._pty_readable.set()
                     return
-                to_send = bytes(self._tx_pending[: RNS.RawChannelWriter.MAX_CHUNK_LEN])
 
-            try:
-                written = writer.write(to_send)
-                if written is None:
-                    written = 0
-                if written <= 0:
-                    time.sleep(0.02)
+            if self._should_use_resource(pending_len, budget):
+                if self._resource_in_flight() or not link.ready_for_new_resource():
+                    time.sleep(sleep_s)
                     return
-            except RNS.Channel.ChannelException as cex:
-                if cex.type == RNS.Channel.CEType.ME_LINK_NOT_READY:
-                    time.sleep(0.02)
+                if not self._flush_tx_resource(budget):
                     return
-                RNS.log(f"Channel send error: {cex}", RNS.LOG_ERROR)
+                continue
+
+            if writer is None:
                 return
-            except Exception as e:
-                RNS.log(f"TX error: {e}", RNS.LOG_ERROR)
+            if not self._flush_tx_channel(writer, budget, sleep_s):
                 return
 
-            with self._tx_lock:
-                del self._tx_pending[:written]
-                if len(self._tx_pending) < self.TX_QUEUE_MAX // 2:
-                    self._pty_readable.set()
+    def _flush_tx_channel(
+        self, writer: RNS.RawChannelWriter, budget: LinkTxBudget, sleep_s: float
+    ) -> bool:
+        """Send one Channel chunk. Returns False if caller should stop flushing."""
+        with self._tx_lock:
+            if not self._tx_pending:
+                self._pty_readable.set()
+                return False
+            # Peel at most one adapted unit; RawChannelWriter also caps to its MDU.
+            to_send = bytes(self._tx_pending[: budget.unit])
+
+        try:
+            written = writer.write(to_send)
+            if written is None:
+                written = 0
+            if written <= 0:
+                time.sleep(sleep_s)
+                return False
+        except RNS.Channel.ChannelException as cex:
+            if cex.type == RNS.Channel.CEType.ME_LINK_NOT_READY:
+                time.sleep(sleep_s)
+                return False
+            RNS.log(f"Channel send error: {cex}", RNS.LOG_ERROR)
+            return False
+        except Exception as e:
+            RNS.log(f"TX error: {e}", RNS.LOG_ERROR)
+            return False
+
+        with self._tx_lock:
+            del self._tx_pending[:written]
+            if len(self._tx_pending) < self.settings.queue_max_bytes // 2:
+                self._pty_readable.set()
+        return True
+
+    def _flush_tx_resource(self, budget: LinkTxBudget) -> bool:
+        """Advertise one Resource from the TX queue. Returns False to stop flush loop."""
+        link = self.link
+        if link is None:
+            return False
+
+        with self._tx_lock:
+            if not self._tx_pending:
+                self._pty_readable.set()
+                return False
+            blob = bytes(self._tx_pending[: budget.resource_max_blob])
+
+        try:
+            resource = RNS.Resource(
+                blob,
+                link,
+                callback=self._on_resource_concluded,
+                auto_compress=self.settings.resource_compress,
+            )
+        except Exception as e:
+            RNS.log(f"Resource create error: {e}", RNS.LOG_ERROR)
+            return False
+
+        with self._resource_lock:
+            self._outgoing_resource = resource
+
+        with self._tx_lock:
+            del self._tx_pending[: len(blob)]
+            if len(self._tx_pending) < self.settings.queue_max_bytes // 2:
+                self._pty_readable.set()
+
+        RNS.log(
+            f"Resource TX {len(blob)} bytes "
+            f"(mode={self.settings.transfer_mode}, unit={budget.unit})",
+            RNS.LOG_INFO,
+        )
+        return True
 
     def run_forever(self) -> None:
         try:
@@ -400,6 +585,7 @@ class SerialSession:
             except Exception:
                 pass
             self.link = None
+        self._adapt_tx_budget(None)
         if self.pty is not None:
             self.pty.close()
             self.pty = None

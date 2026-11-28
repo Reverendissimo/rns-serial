@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# Launcher for the RNS virtual serial bridge.
+# Launcher for the RNS virtual serial bridge (uses project venv).
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-if [[ -x "$ROOT/.venv/bin/python" ]]; then
-  exec "$ROOT/.venv/bin/python" -m rns_serial "$@"
-fi
-exec python3 -m rns_serial "$@"
+exec "$ROOT/.venv/bin/python" -m rns_serial "$@"

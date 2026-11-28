@@ -4,15 +4,17 @@
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 
 import RNS
 
+from .config import (
+    DEFAULT_SERIAL_CONFIG,
+    apply_overrides,
+    ensure_default_config,
+    load_settings,
+)
 from .session import SerialSession
-
-
-DEFAULT_IDENTITY = "~/.rns_serial/identity"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -32,14 +34,19 @@ def main(argv: list[str] | None = None) -> int:
         help="Connect to a listening serial destination (32 hex chars)",
     )
     parser.add_argument(
+        "--serial-config",
+        default=DEFAULT_SERIAL_CONFIG,
+        help=f"rns-serial INI config path (default: {DEFAULT_SERIAL_CONFIG})",
+    )
+    parser.add_argument(
         "--pty-path",
-        default="/tmp/rns-serial",
-        help="Symlink path for the PTY slave (default: /tmp/rns-serial)",
+        default=None,
+        help="Override [serial] pty_path",
     )
     parser.add_argument(
         "--identity",
-        default=DEFAULT_IDENTITY,
-        help=f"Identity file path (default: {DEFAULT_IDENTITY})",
+        default=None,
+        help="Override [serial] identity",
     )
     parser.add_argument(
         "--config",
@@ -49,14 +56,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--coalesce-ms",
         type=int,
-        default=SerialSession.DEFAULT_COALESCE_MS,
-        help="PTY read coalesce window in ms (default: 30)",
+        default=None,
+        help="Override [timing] coalesce_ms",
     )
     parser.add_argument(
         "--newline",
         choices=("raw", "crlf"),
-        default="crlf",
-        help="raw=transparent bytes; crlf=expand lone CR to CRLF (needed for minicom Enter)",
+        default=None,
+        help="Override [serial] newline (raw|crlf)",
     )
     parser.add_argument(
         "-v",
@@ -68,17 +75,19 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
 
-    # Reticulum loglevel: base INFO; each -v increases
-    # Actual level is controlled by ~/.reticulum/config; verbosity flags
-    # still useful for our messages via RNS.log.
-
-    session = SerialSession(
-        identity_path=args.identity,
-        pty_path=args.pty_path,
-        coalesce_ms=args.coalesce_ms,
-        configdir=args.config,
-        newline=args.newline,
+    cfg_path = ensure_default_config(args.serial_config)
+    settings = load_settings(cfg_path)
+    settings = apply_overrides(
+        settings,
+        {
+            "pty_path": args.pty_path,
+            "identity": args.identity,
+            "coalesce_ms": args.coalesce_ms,
+            "newline": args.newline,
+        },
     )
+
+    session = SerialSession(settings=settings, configdir=args.config)
     session.start_reticulum()
 
     try:
@@ -87,24 +96,40 @@ def main(argv: list[str] | None = None) -> int:
             dest = RNS.hexrep(session.destination_hash(), delimit=False)
             print(f"rns-serial listening", flush=True)
             print(f"  destination : {dest}", flush=True)
-            print(f"  pty         : {args.pty_path}", flush=True)
-            print(f"  newline     : {args.newline}", flush=True)
-            print(f"  minicom     : minicom rns-serial", flush=True)
+            _print_settings(cfg_path, settings, session)
             print(f"Connect from peer with:", flush=True)
             print(f"  rns-serial --connect {dest}", flush=True)
             session.run_forever()
         else:
             session.connect(args.connect)
             print(f"rns-serial connected", flush=True)
-            print(f"  pty         : {args.pty_path}", flush=True)
-            print(f"  newline     : {args.newline}", flush=True)
-            print(f"  minicom     : minicom rns-serial", flush=True)
+            _print_settings(cfg_path, settings, session)
             session.run_forever()
     except (TimeoutError, ValueError, RuntimeError) as e:
         print(f"error: {e}", file=sys.stderr)
         session.stop()
         return 1
     return 0
+
+
+def _print_settings(cfg_path: str, settings, session: SerialSession) -> None:
+    b = session._budget
+    print(f"  config      : {cfg_path}", flush=True)
+    print(f"  pty         : {settings.pty_path}", flush=True)
+    print(f"  newline     : {settings.newline}", flush=True)
+    print(f"  coalesce_ms : {settings.coalesce_ms}", flush=True)
+    print(f"  transfer    : {settings.transfer_mode}", flush=True)
+    if settings.transfer_mode != "channel":
+        print(
+            f"  res_thresh  : {settings.resource_threshold_mdus}×unit "
+            f"(now {b.resource_threshold} B)",
+            flush=True,
+        )
+    print(
+        f"  tx_unit     : {b.unit} B (mdu={b.cached_mdu}, adapts on link)",
+        flush=True,
+    )
+    print(f"  minicom     : minicom rns-serial", flush=True)
 
 
 if __name__ == "__main__":
